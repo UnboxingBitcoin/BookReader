@@ -2,7 +2,7 @@
 
 An Apple Books–style reading app that runs in the browser and installs on iPhone, iPad and Android.
 
-**Open it:** https://unboxingbitcoin.github.io/bookreader/
+**Open it:** https://unboxingbitcoin.github.io/BookReader/
 
 ## What it does
 - **Library** with collections (Want to Read, Reading, Finished, Books, PDFs, plus your own), grid or list, sorting, multi-select.
