@@ -1,0 +1,25 @@
+{
+  "name": "folio",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "devDependencies": {
+    "@preact/preset-vite": "^2.10.6",
+    "vite": "^8.4.0"
+  },
+  "dependencies": {
+    "kokoro-js": "^1.2.1",
+    "mammoth": "^1.13.0",
+    "marked": "^18.4.0",
+    "preact": "^11.2.0"
+  },
+  "type": "module"
+}
