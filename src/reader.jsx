@@ -6,7 +6,7 @@ import { db, uid } from './db.js'
 import { makeAnyBook, loadFoliate } from './formats.js'
 import { THEMES, FONTS, HL_COLORS, readerCSS, themeColors, marginGap, isDark } from './themes.js'
 import { buildIndex, rangeFrom, offsetsOf } from './textmodel.js'
-import { ReadAloud, VOICES, engine } from './speech.js'
+import { ReadAloud, VOICES, engine, isIOS } from './speech.js'
 
 const idxCache = new WeakMap()
 const indexOf = doc => { let x = idxCache.get(doc); if (!x) { x = buildIndex(doc); idxCache.set(doc, x) } return x }
@@ -144,15 +144,16 @@ export function Reader({ book, onClose }) {
         updateBook(book.id, { openedAt: Date.now() })
         const t = new ReadAloud({ view, settings: () => stRef.current, meta: { title: book.title, author: book.author, cover: coverURL(book) }, isPDF: view.isFixedLayout })
         ttsRef.current = t
-        t.addEventListener('state', e => setTts(x => ({ ...x, state: e.detail })))
+        t.addEventListener('state', e => setTts(x => ({ ...x, state: e.detail, err: e.detail === 'loading' ? null : x.err })))
         t.addEventListener('sentence', e => setTts(x => ({ ...x, ...e.detail })))
-        t.addEventListener('error', e => { toast('Couldn’t start the voice: ' + e.detail); setDl(null) })
+        t.addEventListener('error', e => { setTts(x => ({ ...x, err: e.detail })); setDl(null) })
+        t.addEventListener('fallback', e => { setTts(x => ({ ...x, fallback: e.detail })); toast('Kokoro couldn’t start (' + e.detail + '). Reading with the built-in voice for now.') })
         t.addEventListener('finished', () => toast('Reached the end of the book'))
         t.addEventListener('slept', () => toast('Sleep timer: stopped reading'))
         t.addEventListener('sleep', e => setTts(x => ({ ...x, sleep: e.detail })))
       } catch (e) { console.error(e); setErr(e.message || String(e)) }
     })()
-    const onProg = p => setDl(p)
+    const onProg = p => setDl(x => ({ ...(x ?? {}), ...p }))
     engine.listeners.add(onProg)
     timer = setInterval(() => {
       if (document.visibilityState !== 'visible' && ttsRef.current?.state !== 'playing') return
@@ -287,6 +288,7 @@ export function Reader({ book, onClose }) {
   const startTts = r => {
     const t = ttsRef.current
     if (!t) return
+    setDl(null)
     setChrome(false); setMenu(false)
     t.start(r)
   }
@@ -314,7 +316,7 @@ export function Reader({ book, onClose }) {
 
   const close = () => { ttsRef.current?.stop(); onClose() }
   const playing = tts.state === 'playing'
-  const showPlayer = tts.state !== 'idle'
+  const showPlayer = tts.state !== 'idle' || !!tts.err
 
   return (
     <div class={'reader opening' + (chrome ? ' chrome' : '') + (fxl ? ' fxl' : '') + (st.flow === 'scrolled' && !fxl ? ' scrolled' : '')} style={ui} ref={host}>
@@ -360,15 +362,17 @@ export function Reader({ book, onClose }) {
           <button class="pb main" aria-label={playing ? 'Pause' : 'Play'} onClick={() => ttsRef.current.toggle()}><I n={playing ? 'pause' : 'play'} /></button>
           <button class="pb" aria-label="Next sentence" onClick={() => ttsRef.current.skip(1)}><I n="fwd15" /></button>
           <div class="info">
-            {tts.state === 'loading' ? <>
-              <b>{dl?.total ? `Downloading voice · ${fmtMB(dl.loaded)} of ${fmtMB(dl.total)} MB` : 'Preparing voice…'}</b>
-              <div class="loadbar"><i style={{ width: dl?.total ? `${(dl.loaded / dl.total) * 100}%` : '8%' }} /></div>
+            {tts.err && tts.state === 'idle' ? <>
+              <b>Voice didn’t start · tap ▶ to retry</b><span style={{ whiteSpace: 'normal' }}>{tts.err}</span>
+            </> : tts.state === 'loading' ? <>
+              <b>{dl?.stage === 'warmup' ? 'Almost ready…' : dl?.stage === 'setup' || (dl?.total && dl.loaded >= dl.total) ? 'Setting up voice… (up to a minute)' : dl?.total ? `Downloading voice · ${fmtMB(dl.loaded)} of ${fmtMB(dl.total)} MB` : 'Preparing voice…'}</b>
+              <div class="loadbar"><i style={{ width: dl?.stage === 'warmup' ? '100%' : dl?.total ? `${(dl.loaded / dl.total) * 100}%` : '8%' }} /></div>
             </> : <>
-              <b>{VOICES.find(v => v[0] === st.voice)?.[1] ?? 'Voice'} · {tts.sleep ? `sleep ${tts.sleep === 'chapter' ? 'at chapter end' : tts.sleep + 'm'}` : 'Reading'}</b>
+              <b>{ttsRef.current?.system ? 'Device voice' : (VOICES.find(v => v[0] === st.voice)?.[1] ?? 'Voice')} · {tts.sleep ? `sleep ${tts.sleep === 'chapter' ? 'at chapter end' : tts.sleep + 'm'}` : 'Reading'}</b>
               <span>{tts.text ?? ''}</span>
             </>}
           </div>
-          <button class="rate" onClick={() => { const n = RATES[(RATES.indexOf(st.rate) + 1) % RATES.length] ?? 1; setSettings({ rate: n }); ttsRef.current.setRate(n) }}>{st.rate}×</button>
+          {tts.err && tts.state === 'idle' ? <button class="pb" aria-label="Dismiss" onClick={() => setTts(x => ({ ...x, err: null }))}><I n="close" /></button> : <button class="rate" onClick={() => { const n = RATES[(RATES.indexOf(st.rate) + 1) % RATES.length] ?? 1; setSettings({ rate: n }); ttsRef.current.setRate(n) }}>{st.rate}×</button>}
           <button class="pb" aria-label="Listening options" onClick={() => setSheet({ type: 'listen' })}><I n="more" /></button>
         </div>
       )}
@@ -676,11 +680,25 @@ function ListenSheet({ st, tts, t, onClose }) {
       <div class="group">
         <div class="row"><span class="grow">Turn pages with the voice</span><Toggle on={st.followAlong} onChange={v => setSettings({ followAlong: v })} /></div>
         <div class="row"><span class="grow">Keep screen on while listening</span><Toggle on={st.keepAwake} onChange={v => setSettings({ keepAwake: v })} /></div>
-        <div class="row"><span class="grow">Voice engine</span>
-          <div class="seg" style={{ width: 190 }}>{[['auto', 'Auto'], ['wasm', 'Compact']].map(([k, l]) => <button key={k} class={st.engine === k ? 'on' : ''} onClick={() => { setSettings({ engine: k }); toast('Applies next time you open the app') }}>{l}</button>)}</div>
-        </div>
       </div>
-      <p class="muted small" style={{ margin: '-6px 4px 14px' }}>Kokoro runs on this device{engine.device ? ` (${engine.device === 'webgpu' ? 'GPU' : 'CPU'})` : ''}. Auto uses the GPU when available (310 MB one-time download); Compact uses a 92 MB model on the CPU.</p>
+      <div class="muted small" style={{ margin: '0 0 6px 4px' }}>VOICE ENGINE</div>
+      <div class="group">
+        {[['auto', 'Automatic', isIOS ? 'Compact Kokoro on iPhone and iPad' : 'GPU Kokoro when available'],
+          ['wasm', 'Kokoro Compact', '90 MB once · works on all phones'],
+          ['webgpu', 'Kokoro Large', '310 MB once · faster, needs lots of memory'],
+          ['system', 'Device voice', 'Instant, no download · uses the phone’s own voices']].map(([k, l, d]) => (
+          <button key={k} class="row" style={{ minHeight: 58 }} onClick={() => {
+            setSettings({ engine: k }); engine.reset()
+            if (t && t.state !== 'idle') setTimeout(() => t.restartHere(), 50)
+          }}>
+            <span class="grow" style={{ display: 'grid' }}>{l}<small class="muted" style={{ fontSize: 13 }}>{d}</small></span>{st.engine === k && <I n="check" style={{ color: 'var(--accent)' }} />}
+          </button>
+        ))}
+      </div>
+      <p class="muted small" style={{ margin: '-6px 4px 14px' }}>
+        {t?.system ? 'Now reading with the device voice.' : engine.device ? `Kokoro is running on this device (${engine.device === 'webgpu' ? 'GPU' : 'CPU'}).` : 'Kokoro runs on this device; nothing is sent online.'}
+        {engine.lastError ? ` Last Kokoro problem: ${engine.lastError}.` : ''}
+      </p>
       {tts.state !== 'idle' && <div class="group"><button class="row danger" onClick={() => { t.stop(); onClose() }}><span class="grow">Stop Reading</span><I n="stop" /></button></div>}
     </Sheet>
   )

@@ -12,17 +12,47 @@ export const VOICES = [
   ['bm_fable', 'Fable', 'British · Male'],
 ]
 
+export const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+const SILENT = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA='
+
 class Engine {
-  worker = null; ready = null; device = null; jobs = new Map(); seq = 0
+  worker = null; ready = null; device = null; jobs = new Map(); seq = 0; pref = null; lastError = null
   listeners = new Set()
-  load(engine) {
-    if (this.ready) return this.ready
-    this.worker = new Worker(new URL('tts-worker.js', document.baseURI), { type: 'module' })
+  #emit(p) { this.listeners.forEach(f => f(p)) }
+  // 'auto' picks the small CPU model on iPhone/iPad (the 310 MB GPU model can run Safari out of memory)
+  resolve(pref) { return pref === 'auto' ? (isIOS ? 'wasm' : 'auto') : pref }
+  reset() {
+    try { this.worker?.terminate() } catch {}
+    for (const j of this.jobs.values()) j.rej(new Error('reset'))
+    this.jobs.clear(); this.worker = null; this.ready = null; this.device = null
+  }
+  load(pref) {
+    const want = this.resolve(pref)
+    if (this.ready && this.pref === want) return this.ready
+    this.reset(); this.pref = want
     this.ready = new Promise((res, rej) => {
+      let last = Date.now(), stage = 'download', done = false
+      const fail = msg => {
+        if (done) return
+        done = true; clearInterval(dog); this.lastError = msg
+        try { this.worker?.terminate() } catch {}
+        this.worker = null; this.ready = null
+        rej(new Error(msg))
+      }
+      const dog = setInterval(() => {
+        const limit = stage === 'download' ? 90000 : 150000
+        if (Date.now() - last > limit) fail(stage === 'download' ? 'the voice download stopped' : 'setting up the voice took too long (the phone may be low on memory)')
+      }, 5000)
+      try { this.worker = new Worker(new URL('tts-worker.js', document.baseURI), { type: 'module' }) }
+      catch (e) { fail('this browser can’t run the voice (' + e.message + ')'); return }
+      this.worker.onerror = e => fail('the voice engine crashed' + (e?.message ? ': ' + e.message : ''))
+      this.worker.onmessageerror = () => fail('the voice engine sent bad data')
       this.worker.onmessage = ({ data }) => {
-        if (data.type === 'progress') this.listeners.forEach(f => f(data))
-        else if (data.type === 'ready') { this.device = data.device; res(data.device) }
-        else if (data.type === 'load-error') { this.ready = null; this.worker.terminate(); rej(new Error(data.message)) }
+        last = Date.now()
+        if (data.type === 'progress') this.#emit({ ...data, stage: 'download' })
+        else if (data.type === 'stage') { stage = data.stage; this.#emit({ stage: data.stage }) }
+        else if (data.type === 'ready') { done = true; clearInterval(dog); this.device = data.device; this.lastError = null; res(data.device) }
+        else if (data.type === 'load-error') fail(data.message)
         else if (data.type === 'audio' || data.type === 'error') {
           const j = this.jobs.get(data.id); this.jobs.delete(data.id)
           if (!j) return
@@ -30,13 +60,14 @@ class Engine {
           else j.res({ url: URL.createObjectURL(new Blob([data.wav], { type: 'audio/wav' })), duration: data.duration, ms: data.ms })
         }
       }
-      this.worker.postMessage({ type: 'load', engine })
+      this.worker.postMessage({ type: 'load', engine: want })
     })
     return this.ready
   }
   gen(text, voice) {
     const id = ++this.seq
     const p = new Promise((res, rej) => this.jobs.set(id, { res, rej }))
+    if (!this.worker) { this.jobs.get(id).rej(new Error('voice not loaded')); this.jobs.delete(id); return p }
     this.worker.postMessage({ type: 'gen', id, text, voice })
     p.id = id
     return p
@@ -44,6 +75,11 @@ class Engine {
   cancelExcept(ids) { this.worker?.postMessage({ type: 'cancel', keep: ids }) }
 }
 export const engine = new Engine()
+
+const pickVoice = lang => {
+  const vs = (globalThis.speechSynthesis?.getVoices() ?? []).filter(v => v.lang?.toLowerCase().startsWith(lang))
+  return vs.find(v => /premium/i.test(v.name)) ?? vs.find(v => /enhanced|siri/i.test(v.name)) ?? vs.find(v => v.default) ?? vs[0] ?? null
+}
 
 export class ReadAloud extends EventTarget {
   state = 'idle'   // idle | loading | playing | paused
@@ -86,20 +122,32 @@ export class ReadAloud extends EventTarget {
     for (let k = this.i; k < this.list.length && k < this.i + 60 && chars < 4500; k++) { this.#clip(k); chars += this.list[k].text.length }
     for (const [k, p] of this.cache) if (k < this.i - 1) { p.then(c => URL.revokeObjectURL(c.url), () => {}); this.cache.delete(k) }
   }
+  #unlock() {
+    // iOS only lets audio start inside a tap, so prime both players now
+    try { this.audio.src = SILENT; this.audio.play().catch(() => {}) } catch {}
+    try { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u) } catch {}
+  }
   async start(fromRange) {
     const tok = ++this.token
+    this.#unlock()
     this.#set('loading')
-    try {
-      await engine.load(this.env.settings().engine)
-    } catch (e) {
-      this.#set('idle'); this.#emit('error', e.message); return
+    const pref = this.env.settings().engine
+    this.system = pref === 'system'
+    if (!this.system) {
+      try { await engine.load(pref) }
+      catch (e) {
+        if (tok !== this.token) return
+        if (!('speechSynthesis' in globalThis)) { this.#set('idle'); this.#emit('error', e.message); return }
+        this.system = true
+        this.#emit('fallback', e.message)
+      }
     }
     if (tok !== this.token) return
     if (!this.#loadSection()) { this.#set('idle'); return }
     this.i = 0
     const r = fromRange ?? this.env.view.lastLocation?.range
     if (r && r.startContainer?.ownerDocument === this.doc) {
-      const k = this.list.findIndex(s => s.range.compareBoundaryPoints(Range.END_TO_START, r) > 0)
+      const k = this.list.findIndex(s => s.range.compareBoundaryPoints(Range.START_TO_END, r) > 0)
       if (k >= 0) this.i = k
     }
     this.#keepAwake(true)
@@ -121,20 +169,43 @@ export class ReadAloud extends EventTarget {
         this.navigating = false
         continue
       }
-      this.#prefetch()
       this.#set(this.state === 'paused' ? 'paused' : 'playing')
       let clip
-      try { clip = await this.#clip(this.i) } catch (e) { this.i++; continue }
+      if (this.system) clip = { system: true }
+      else {
+        this.#prefetch()
+        try { clip = await this.#clip(this.i) } catch (e) { if (!engine.worker) { this.system = true; this.#emit('fallback', e.message); continue } this.i++; continue }
+      }
       if (tok !== this.token) return
       this.#highlight(this.list[this.i].range)
       this.#emit('sentence', { i: this.i, n: this.list.length, text: this.list[this.i].text })
       await this.#play(clip, tok)
       if (tok !== this.token) return
+      if (this.halt) { const m = this.halt; this.halt = null; this.stop(); this.#emit('error', m); return }
       if (this.sleepAt && Date.now() >= this.sleepAt) { this.stop(); this.#emit('slept'); return }
       this.i++
     }
   }
   #play(clip, tok) {
+    if (clip.system) return new Promise(res => {
+      const u = new SpeechSynthesisUtterance(this.list[this.i].text)
+      const lang = this.doc?.documentElement.lang?.slice(0, 2) || 'en'
+      u.voice = pickVoice(lang); u.lang = u.voice?.lang ?? lang
+      u.rate = Math.min(2, this.env.settings().rate)
+      let fin = false
+      const t0 = Date.now(), text = this.list[this.i].text
+      const done = () => { if (!fin) { fin = true; res() } }
+      const check = ev => {
+        // a sentence that "finishes" instantly means the voice isn't really speaking
+        const bad = ev?.type === 'error' && ev.error !== 'interrupted' && ev.error !== 'canceled' || (Date.now() - t0 < 120 && text.length > 20)
+        this.sysFails = bad ? (this.sysFails ?? 0) + 1 : 0
+        if (this.sysFails >= 3) { this.sysFails = 0; this.halt = (engine.lastError ? `Kokoro: ${engine.lastError}. ` : '') + 'The device voice isn’t working either' }
+        done()
+      }
+      u.onend = check; u.onerror = check
+      this.onToken = () => { try { speechSynthesis.cancel() } catch {} done() }
+      if (this.state !== 'paused') speechSynthesis.speak(u); else this.pendingUtter = u
+    })
     return new Promise(res => {
       const a = this.audio
       a.src = clip.url
@@ -154,19 +225,28 @@ export class ReadAloud extends EventTarget {
       const vis = this.env.view.lastLocation?.range
       const inView = vis && vis.startContainer.ownerDocument === doc &&
         range.compareBoundaryPoints(Range.START_TO_START, vis) >= 0 &&
-        range.compareBoundaryPoints(Range.START_TO_END, vis) <= 0
+        range.compareBoundaryPoints(Range.END_TO_START, vis) < 0
       if (!inView) this.env.view.renderer.scrollToAnchor?.(range)
     }
   }
-  pause() { if (this.state === 'playing') { this.audio.pause(); this.#set('paused'); this.#keepAwake(false) } }
+  pause() {
+    if (this.state !== 'playing') return
+    if (this.system) { try { speechSynthesis.pause() } catch {} } else this.audio.pause()
+    this.#set('paused'); this.#keepAwake(false)
+  }
   resume() {
-    if (this.state === 'paused') { this.#set('playing'); this.#keepAwake(true); if (this.audio.src && !this.audio.ended) this.audio.play().catch(() => {}); }
+    if (this.state !== 'paused') return
+    this.#set('playing'); this.#keepAwake(true)
+    if (this.system) {
+      if (this.pendingUtter) { speechSynthesis.speak(this.pendingUtter); this.pendingUtter = null }
+      else try { speechSynthesis.resume() } catch {}
+    } else if (this.audio.src && !this.audio.ended) this.audio.play().catch(() => {})
   }
   toggle() { this.state === 'playing' ? this.pause() : this.state === 'paused' ? this.resume() : this.start() }
   skip(d) {
     if (!this.list) return
     const tok = ++this.token
-    this.onToken?.()
+    this.onToken?.(); this.pendingUtter = null
     this.audio.pause()
     this.i = Math.max(0, Math.min(this.list.length, this.i + d))
     const paused = this.state === 'paused'
@@ -181,7 +261,8 @@ export class ReadAloud extends EventTarget {
   }
   setRate(r) { this.audio.playbackRate = r }
   stop() {
-    this.token++; this.onToken?.(); this.audio.pause()
+    this.token++; this.onToken?.(); this.audio.pause(); this.pendingUtter = null
+    if (this.system) try { speechSynthesis.cancel() } catch {}
     this.#highlight(null); this.#clearCache(); this.list = null
     this.sleepAt = null; this.sleepEndOfChapter = false
     this.#keepAwake(false); this.#set('idle')

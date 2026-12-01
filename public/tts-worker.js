@@ -19,6 +19,11 @@ const wav16 = (f32, rate) => {
   return buf
 }
 
+let readyFlag = false
+const fail = m => { if (!readyFlag) postMessage({ type: 'load-error', message: m }) }
+self.addEventListener('error', e => fail(String(e?.message ?? e)))
+self.addEventListener('unhandledrejection', e => fail(String(e?.reason?.message ?? e?.reason ?? 'unknown error')))
+
 async function load(pref) {
   let dev = pref === 'wasm' ? 'wasm' : null
   if (!dev) {
@@ -30,8 +35,9 @@ async function load(pref) {
       files[p.file] = [p.loaded, p.total]
       const v = Object.values(files)
       postMessage({ type: 'progress', loaded: v.reduce((a, x) => a + x[0], 0), total: v.reduce((a, x) => a + x[1], 0) })
-    }
+    } else if (p.status === 'done' || p.status === 'ready') postMessage({ type: 'stage', stage: 'setup' })
   }
+  postMessage({ type: 'stage', stage: 'download', device: dev })
   try {
     tts = await KokoroTTS.from_pretrained(MODEL, { dtype: dev === 'webgpu' ? 'fp32' : 'q8', device: dev, progress_callback })
   } catch (e) {
@@ -40,6 +46,7 @@ async function load(pref) {
     tts = await KokoroTTS.from_pretrained(MODEL, { dtype: 'q8', device: 'wasm', progress_callback })
   }
   device = dev
+  postMessage({ type: 'stage', stage: 'warmup' })
   // warm up so the first real sentence is quick
   try { await tts.generate('Ready.', { voice: 'af_heart' }) } catch {}
   return dev
@@ -68,6 +75,7 @@ onmessage = async ({ data }) => {
     try {
       loading ??= load(data.engine)
       const dev = await loading
+      readyFlag = true
       postMessage({ type: 'ready', device: dev })
     } catch (e) {
       loading = null
