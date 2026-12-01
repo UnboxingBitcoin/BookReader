@@ -1,5 +1,5 @@
 // Offline support: app files cached as used; voice runtime and fonts cached once.
-const V = 'folio-v2'
+const V = 'folio-v3'
 self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(V).then(c => c.addAll(['./', './index.html', './manifest.webmanifest']).catch(() => {}))) })
 self.addEventListener('activate', e => e.waitUntil((async () => {
   for (const k of await caches.keys()) if (k !== V && k.startsWith('folio-')) await caches.delete(k)
