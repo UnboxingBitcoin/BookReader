@@ -81,7 +81,9 @@ export class ReadAloud extends EventTarget {
     return this.cache.get(i)
   }
   #prefetch() {
-    for (let k = this.i; k < Math.min(this.list.length, this.i + 4); k++) this.#clip(k)
+    // Generate ahead about three pages (~4500 characters), and keep generating as reading moves on.
+    let chars = 0
+    for (let k = this.i; k < this.list.length && k < this.i + 60 && chars < 4500; k++) { this.#clip(k); chars += this.list[k].text.length }
     for (const [k, p] of this.cache) if (k < this.i - 1) { p.then(c => URL.revokeObjectURL(c.url), () => {}); this.cache.delete(k) }
   }
   async start(fromRange) {
